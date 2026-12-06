@@ -28,6 +28,19 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// SHAMismatchErrorMsg is the message of the error returned when a reference update loses its
+// compare-and-swap.
+const SHAMismatchErrorMsg = "ref update failed: SHA mismatch (optimistic locking failure)"
+
+// IsSHAMismatchError returns true if a reference update lost its compare-and-swap, because the
+// reference was moved by a concurrent write. The message is matched rather than the error value,
+// because only the status and the message survive the call to the remote git service.
+func IsSHAMismatchError(err error) bool {
+	return err != nil &&
+		errors.IsPreconditionFailed(err) &&
+		strings.Contains(err.Error(), SHAMismatchErrorMsg)
+}
+
 // CreateRefUpdater creates new RefUpdater object. Options WithHooks and WithNoUpdate can be provided.
 func CreateRefUpdater(
 	repoPath string,
@@ -83,6 +96,7 @@ func WithNoUpdate(u *RefUpdater) error {
 // RefUpdater is an entity that is responsible for update of a reference.
 // It will call pre-receive hook prior to the update and post-receive hook after the update.
 // It has a state machine to guarantee that methods are called in the correct order (Init, Pre, Update, Post).
+// The methods are not meant to be called directly, but through sharedrepo.Runner or sharedrepo.RefRunner.
 type RefUpdater struct {
 	state      refUpdaterState
 	hookClient Client
@@ -117,38 +131,6 @@ const (
 	statePost
 	stateDone
 )
-
-// Do runs full ref update by executing all methods in the correct order.
-func (u *RefUpdater) Do(ctx context.Context, refs []ReferenceUpdate) error {
-	if err := u.Init(ctx, refs); err != nil {
-		return fmt.Errorf("init failed: %w", err)
-	}
-
-	if err := u.Pre(ctx); err != nil {
-		return fmt.Errorf("pre failed: %w", err)
-	}
-
-	if err := u.UpdateRef(ctx); err != nil {
-		return fmt.Errorf("update failed: %w", err)
-	}
-
-	if err := u.Post(ctx); err != nil {
-		return fmt.Errorf("post failed: %w", err)
-	}
-
-	return nil
-}
-
-// DoOne runs full ref update of only one reference.
-func (u *RefUpdater) DoOne(ctx context.Context, ref string, oldValue, newValue sha.SHA) error {
-	return u.Do(ctx, []ReferenceUpdate{
-		{
-			Ref: ref,
-			Old: oldValue,
-			New: newValue,
-		},
-	})
-}
 
 func (u *RefUpdater) Init(ctx context.Context, refs []ReferenceUpdate) error {
 	if u.state != stateInit {
@@ -204,19 +186,24 @@ func (u *RefUpdater) Init(ctx context.Context, refs []ReferenceUpdate) error {
 }
 
 // Pre runs the pre-receive git hook if hooks were enabled with WithHooks option.
-func (u *RefUpdater) Pre(ctx context.Context, alternateDirs ...string) error {
+//
+// The returned Output holds the messages produced by the hook, and it should be inspected even if an error is returned.
+// When the hook ran and rejected the update, the error is returned together with the hook's Output, because the
+// messages explain the rejection and are meant to be shown to the user.
+// The Output is zero if the hook wasn't called or if the call to it failed.
+func (u *RefUpdater) Pre(ctx context.Context, alternateDirs ...string) (Output, error) {
 	if u == nil {
-		return nil
+		return Output{}, nil
 	}
 
 	if u.state != statePre {
-		return fmt.Errorf("invalid operation order: pre-receive hook requires state=%s, current state=%s",
+		return Output{}, fmt.Errorf("invalid operation order: pre-receive hook requires state=%s, current state=%s",
 			statePre, u.state)
 	}
 
 	if len(u.refs) == 0 || u.hookClient == nil {
 		u.state = stateUpdate
-		return nil
+		return Output{}, nil
 	}
 
 	out, err := u.hookClient.PreReceive(ctx, PreReceiveInput{
@@ -226,7 +213,7 @@ func (u *RefUpdater) Pre(ctx context.Context, alternateDirs ...string) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("pre-receive call failed with: %w", err)
+		return Output{}, fmt.Errorf("pre-receive call failed with: %w", err)
 	}
 	if out.Error != nil {
 		log.Ctx(ctx).Debug().
@@ -237,12 +224,12 @@ func (u *RefUpdater) Pre(ctx context.Context, alternateDirs ...string) error {
 		if len(out.RuleViolations) > 0 {
 			blockErr = blockErr.SetDetails(map[string]any{RuleViolationsErrorDetailsKey: out.RuleViolations})
 		}
-		return blockErr
+		return out, blockErr
 	}
 
 	u.state = stateUpdate
 
-	return nil
+	return out, nil
 }
 
 // UpdateRef updates the git reference.
@@ -282,7 +269,7 @@ func (u *RefUpdater) UpdateRef(ctx context.Context) error {
 			if cErr.IsSHAMismatchErr() {
 				// Include the git error which contains the actual SHAs
 				return errors.PreconditionFailedf(
-					"ref update failed: SHA mismatch (optimistic locking failure): %s",
+					SHAMismatchErrorMsg+": %s",
 					cErr.Error(),
 				)
 			}
@@ -301,7 +288,8 @@ func (u *RefUpdater) UpdateRef(ctx context.Context) error {
 	return nil
 }
 
-// SkipUpdateRef updates the git reference.
+// SkipUpdateRef skips the update of the git reference. The reference is left untouched, but the updater moves on to
+// the state in which Post can be called, so the post-receive hook still runs.
 func (u *RefUpdater) SkipUpdateRef(context.Context) error {
 	if u == nil {
 		return nil
@@ -316,20 +304,25 @@ func (u *RefUpdater) SkipUpdateRef(context.Context) error {
 	return nil
 }
 
-// Post runs the pre-receive git hook if hooks were enabled with WithHooks option.
-func (u *RefUpdater) Post(ctx context.Context, alternateDirs ...string) error {
+// Post runs the post-receive git hook if hooks were enabled with WithHooks option.
+//
+// The returned Output holds the messages produced by the hook, and it should be inspected even if an error is returned.
+// When the hook ran and reported an error, the error is returned together with the hook's Output, because the
+// messages describe what went wrong and are meant to be shown to the user.
+// The Output is zero if the hook wasn't called or if the call to it failed.
+func (u *RefUpdater) Post(ctx context.Context, alternateDirs ...string) (Output, error) {
 	if u == nil {
-		return nil
+		return Output{}, nil
 	}
 
 	if u.state != statePost {
-		return fmt.Errorf("invalid operation order: post-receive hook requires state=%s, current state=%s",
+		return Output{}, fmt.Errorf("invalid operation order: post-receive hook requires state=%s, current state=%s",
 			statePost, u.state)
 	}
 
 	if len(u.refs) == 0 || u.hookClient == nil {
 		u.state = stateDone
-		return nil
+		return Output{}, nil
 	}
 
 	out, err := u.hookClient.PostReceive(ctx, PostReceiveInput{
@@ -339,15 +332,15 @@ func (u *RefUpdater) Post(ctx context.Context, alternateDirs ...string) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("post-receive call failed with: %w", err)
+		return Output{}, fmt.Errorf("post-receive call failed with: %w", err)
 	}
 	if out.Error != nil {
-		return fmt.Errorf("post-receive call returned error: %q", *out.Error)
+		return out, fmt.Errorf("post-receive call returned error: %q", *out.Error)
 	}
 
 	u.state = stateDone
 
-	return nil
+	return out, nil
 }
 
 func (u *RefUpdater) Refs() []ReferenceUpdate {

@@ -38,6 +38,15 @@ import (
 	"github.com/harness/gitness/types/enum"
 )
 
+// gitEventIdleTimeout is how long a git event may be handled before the message is re-claimed and the
+// event handled a second time. Everything the handler does inline has to stay well below it.
+const gitEventIdleTimeout = 15 * time.Second
+
+// codeOwnerReevaluator refreshes the code owner recommendations of a pull request after a push.
+type codeOwnerReevaluator interface {
+	Reevaluate(ctx context.Context, repo *types.RepositoryCore, pr *types.PullReq) error
+}
+
 type Service struct {
 	pullreqEvReporter       *pullreqevents.Reporter
 	tx                      dbtx.Transactor
@@ -58,6 +67,7 @@ type Service struct {
 	fileViewStore           store.PullReqFileViewStore
 	sseStreamer             sse.Streamer
 	urlProvider             url.Provider
+	codeOwnerReevaluator    codeOwnerReevaluator // optional
 
 	cancelMutex        sync.Mutex
 	cancelMergeability map[string]context.CancelFunc
@@ -90,6 +100,7 @@ func New(ctx context.Context,
 	bus pubsub.PubSub,
 	urlProvider url.Provider,
 	sseStreamer sse.Streamer,
+	codeOwnerReevaluator *CodeOwnerReevaluator,
 ) (*Service, error) {
 	service := &Service{
 		pullreqEvReporter:       pullreqEvReporter,
@@ -115,6 +126,11 @@ func New(ctx context.Context,
 		sseStreamer:             sseStreamer,
 	}
 
+	// A nil pointer must not become a non-nil interface.
+	if codeOwnerReevaluator != nil {
+		service.codeOwnerReevaluator = codeOwnerReevaluator
+	}
+
 	var err error
 
 	// handle git branch events to trigger specific pull request events
@@ -122,11 +138,10 @@ func New(ctx context.Context,
 	const groupGit = "gitness:pullreq:git"
 	_, err = gitReaderFactory.Launch(ctx, groupGit, config.InstanceID,
 		func(r *gitevents.Reader) error {
-			const idleTimeout = 15 * time.Second
 			r.Configure(
 				stream.WithConcurrency(config.PullReq.GitEventsConcurrency),
 				stream.WithHandlerOptions(
-					stream.WithIdleTimeout(idleTimeout),
+					stream.WithIdleTimeout(gitEventIdleTimeout),
 					stream.WithMaxRetries(3),
 				))
 
@@ -240,6 +255,31 @@ func NewWithReviewerStores(
 		pullreqStore:           pullreqStore,
 		reviewerStore:          reviewerStore,
 		userGroupReviewerStore: userGroupReviewerStore,
+	}
+}
+
+// NewWithReviewerAddStores builds a Service exposing only the dependencies of AddReviewer and ReRequestReviewer.
+// It is meant for tests in other packages that need to exercise adding or re-requesting a reviewer
+// without constructing the full Service via New.
+func NewWithReviewerAddStores(
+	tx dbtx.Transactor,
+	authorizer authz.Authorizer,
+	principalStore store.PrincipalStore,
+	pullreqStore store.PullReqStore,
+	activityStore store.PullReqActivityStore,
+	reviewerStore store.PullReqReviewerStore,
+	reviewerSuggestionStore store.PullReqReviewerSuggestionStore,
+	userGroupReviewerStore store.UserGroupReviewerStore,
+) *Service {
+	return &Service{
+		tx:                      tx,
+		authorizer:              authorizer,
+		principalStore:          principalStore,
+		pullreqStore:            pullreqStore,
+		activityStore:           activityStore,
+		reviewerStore:           reviewerStore,
+		reviewerSuggestionStore: reviewerSuggestionStore,
+		userGroupReviewerStore:  userGroupReviewerStore,
 	}
 }
 

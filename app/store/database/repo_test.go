@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -86,6 +87,77 @@ func TestDatabase_GetSize(t *testing.T) {
 	}
 }
 
+func TestDatabase_UpdateLastGITPush(t *testing.T) {
+	db, teardown := setupDB(t)
+	defer teardown()
+
+	principalStore, spaceStore, spacePathStore, repoStore := setupStores(t, db)
+
+	ctx := context.Background()
+
+	createUser(ctx, t, principalStore)
+	createSpace(ctx, t, spaceStore, spacePathStore, userID, 1, 0)
+
+	repoID := int64(1)
+	createRepo(ctx, t, repoStore, repoID, 1, repoSize)
+
+	before, err := repoStore.Find(ctx, repoID)
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+
+	if err = repoStore.UpdateLastGITPush(ctx, repoID, 2_000); err != nil {
+		t.Fatalf("UpdateLastGITPush() error = %v", err)
+	}
+	if err = repoStore.UpdateLastGITPush(ctx, repoID, 1_000); err != nil {
+		t.Fatalf("UpdateLastGITPush() older timestamp error = %v", err)
+	}
+
+	after, err := repoStore.Find(ctx, repoID)
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+	if after.LastGITPush != 2_000 {
+		t.Errorf("LastGITPush = %d, want 2000", after.LastGITPush)
+	}
+	if after.Version != before.Version || after.Updated != before.Updated || after.PullReqSeq != before.PullReqSeq {
+		t.Errorf("repo version/updated/seq changed: before=%+v after=%+v", before, after)
+	}
+
+	if err = repoStore.UpdateLastGITPush(ctx, 999, 3_000); err != nil {
+		t.Errorf("UpdateLastGITPush() missing repo error = %v, want nil", err)
+	}
+
+	stale := *after
+	stale.LastGITPush = 0
+	stale.Description = "touched"
+	if err = repoStore.Update(ctx, &stale); err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	kept, err := repoStore.Find(ctx, repoID)
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+	if kept.LastGITPush != 2_000 {
+		t.Errorf("Update() LastGITPush = %d, want 2000", kept.LastGITPush)
+	}
+
+	deletedAt := int64(50)
+	if err = repoStore.SoftDelete(ctx, kept, deletedAt); err != nil {
+		t.Fatalf("SoftDelete() error = %v", err)
+	}
+	if err = repoStore.UpdateLastGITPush(ctx, repoID, 4_000); err != nil {
+		t.Fatalf("UpdateLastGITPush() deleted repo error = %v", err)
+	}
+	deleted, err := repoStore.FindDeleted(ctx, repoID, &deletedAt)
+	if err != nil {
+		t.Fatalf("FindDeleted() error = %v", err)
+	}
+	if deleted.LastGITPush != 2_000 {
+		t.Errorf("deleted LastGITPush = %d, want 2000", deleted.LastGITPush)
+	}
+}
+
 func TestDatabase_Count(t *testing.T) {
 	db, teardown := setupDB(t)
 	defer teardown()
@@ -130,6 +202,146 @@ func TestDatabase_CountAll(t *testing.T) {
 	}
 	if count != numRepos {
 		t.Errorf("count = %v, want %v", count, numRepos)
+	}
+}
+
+func TestDatabase_List_RepoType(t *testing.T) {
+	db, teardown := setupDB(t)
+	defer teardown()
+
+	principalStore, spaceStore, spacePathStore, repoStore := setupStores(t, db)
+
+	ctx := context.Background()
+
+	createUser(ctx, t, principalStore)
+	createSpace(ctx, t, spaceStore, spacePathStore, userID, 1, 0)
+	createRepo(ctx, t, repoStore, 1, 1, 0)
+
+	linked := types.Repository{
+		Identifier: "linked_repo", ID: 2, GitUID: "linked_repo",
+		ParentID: 1,
+		Type:     enum.RepoTypeLinked,
+		Tags:     json.RawMessage{},
+	}
+	if err := repoStore.Create(ctx, &linked); err != nil {
+		t.Fatalf("failed to create linked repo: %v", err)
+	}
+
+	native := &types.RepoFilter{Types: []enum.RepoType{enum.RepoTypeNormal}}
+	repos, err := repoStore.List(ctx, 1, native)
+	if err != nil {
+		t.Fatalf("failed to list repos: %v", err)
+	}
+	if len(repos) != 1 {
+		t.Fatalf("len(repos) = %d, want 1", len(repos))
+	}
+	if repos[0].Identifier != "repo_1" {
+		t.Errorf("identifier = %q, want repo_1", repos[0].Identifier)
+	}
+
+	count, err := repoStore.Count(ctx, 1, native)
+	if err != nil {
+		t.Fatalf("failed to count repos: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("count = %d, want 1", count)
+	}
+
+	linkedOnly, err := repoStore.List(ctx, 1, &types.RepoFilter{Types: []enum.RepoType{enum.RepoTypeLinked}})
+	if err != nil {
+		t.Fatalf("failed to list linked repos: %v", err)
+	}
+	if len(linkedOnly) != 1 || linkedOnly[0].Identifier != "linked_repo" {
+		t.Fatalf("linked filter len = %d, want linked_repo", len(linkedOnly))
+	}
+
+	all, err := repoStore.List(ctx, 1, &types.RepoFilter{})
+	if err != nil {
+		t.Fatalf("failed to list repos without the filter: %v", err)
+	}
+	if len(all) != 2 {
+		t.Errorf("len(all) = %d, want 2", len(all))
+	}
+}
+
+func TestDatabase_List_Language(t *testing.T) {
+	db, teardown := setupDB(t)
+	defer teardown()
+
+	principalStore, spaceStore, spacePathStore, repoStore := setupStores(t, db)
+	repoLangStore := database.NewRepoLangStore(db)
+
+	ctx := context.Background()
+
+	createUser(ctx, t, principalStore)
+	createSpace(ctx, t, spaceStore, spacePathStore, userID, 1, 0)
+
+	createRepo(ctx, t, repoStore, 1, 1, 0)
+	createRepo(ctx, t, repoStore, 2, 1, 0)
+	createRepo(ctx, t, repoStore, 3, 1, 0)
+
+	insertRepoLangs(ctx, t, repoLangStore, 1, "Go")
+	insertRepoLangs(ctx, t, repoLangStore, 2, "Go", "TypeScript")
+	insertRepoLangs(ctx, t, repoLangStore, 3, "Python")
+
+	tests := []struct {
+		name      string
+		languages []string
+		want      []string
+	}{
+		{
+			name:      "single language, case-insensitive",
+			languages: []string{"go"},
+			want:      []string{"repo_1", "repo_2"},
+		},
+		{
+			name:      "secondary language of a repo",
+			languages: []string{"TypeScript"},
+			want:      []string{"repo_2"},
+		},
+		{
+			name:      "multiple languages are ORed",
+			languages: []string{"Go", "Python"},
+			want:      []string{"repo_1", "repo_2", "repo_3"},
+		},
+		{
+			name:      "unknown language matches nothing",
+			languages: []string{"Rust"},
+			want:      []string{},
+		},
+		{
+			name:      "empty filter returns every repo",
+			languages: nil,
+			want:      []string{"repo_1", "repo_2", "repo_3"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter := &types.RepoFilter{Languages: tt.languages}
+
+			repos, err := repoStore.List(ctx, 1, filter)
+			if err != nil {
+				t.Fatalf("failed to list repos: %v", err)
+			}
+
+			got := make([]string, len(repos))
+			for i, r := range repos {
+				got[i] = r.Identifier
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("List() identifiers = %v, want %v", got, tt.want)
+			}
+
+			count, err := repoStore.Count(ctx, 1, filter)
+			if err != nil {
+				t.Fatalf("failed to count repos: %v", err)
+			}
+			if int(count) != len(tt.want) {
+				t.Errorf("Count() = %d, want %d", count, len(tt.want))
+			}
+		})
 	}
 }
 
@@ -246,6 +458,37 @@ func TestDatabase_ListSizeInfos(t *testing.T) {
 	}
 }
 
+func TestRepoStore_SoftDeleteUpdatesRepo(t *testing.T) {
+	db, teardown := setupDB(t)
+	defer teardown()
+
+	principalStore, spaceStore, spacePathStore, repoStore := setupStores(t, db)
+
+	ctx := context.Background()
+
+	createUser(ctx, t, principalStore)
+	createSpace(ctx, t, spaceStore, spacePathStore, userID, 1, 0)
+	createRepo(ctx, t, repoStore, 1, 1, 0)
+
+	repo, err := repoStore.Find(ctx, 1)
+	if err != nil {
+		t.Fatalf("Find() error = %v", err)
+	}
+	version := repo.Version
+
+	const deletedAt = int64(1700000000000)
+	if err := repoStore.SoftDelete(ctx, repo, deletedAt); err != nil {
+		t.Fatalf("SoftDelete() error = %v", err)
+	}
+
+	if repo.Deleted == nil || *repo.Deleted != deletedAt {
+		t.Errorf("repo.Deleted = %v, want %d", repo.Deleted, deletedAt)
+	}
+	if repo.Version != version+1 {
+		t.Errorf("repo.Version = %d, want %d", repo.Version, version+1)
+	}
+}
+
 func createRepo(
 	ctx context.Context,
 	t *testing.T,
@@ -265,6 +508,26 @@ func createRepo(
 	}
 	if err := repoStore.Create(ctx, &repo); err != nil {
 		t.Fatalf("failed to create repo %v", err)
+	}
+}
+
+// insertRepoLangs records the given languages for a repo so language-filter tests have data.
+func insertRepoLangs(
+	ctx context.Context,
+	t *testing.T,
+	repoLangStore *database.RepoLangStore,
+	repoID int64,
+	languages ...string,
+) {
+	t.Helper()
+
+	stats := make([]*types.RepoLangStat, len(languages))
+	for i, language := range languages {
+		stats[i] = &types.RepoLangStat{Language: language, Bytes: 1, Files: 1}
+	}
+
+	if err := repoLangStore.InsertByRepoID(ctx, repoID, stats); err != nil {
+		t.Fatalf("failed to insert repo languages: %v", err)
 	}
 }
 

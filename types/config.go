@@ -50,6 +50,20 @@ type Config struct {
 		ServiceName string `envconfig:"GITNESS_PROFILER_SERVICE_NAME" default:"gitness"`
 	}
 
+	// Tracing defines the OpenTelemetry tracing configuration. The exporter, sampler and resource are
+	// configured through the standard OTEL_* environment variables.
+	Tracing struct {
+		// Exporter turns tracing on with "otlp"; the default "none" keeps it off.
+		Exporter string `envconfig:"OTEL_TRACES_EXPORTER" default:"none"`
+		// HTTPGRPCEnabled traces incoming and outgoing HTTP and gRPC requests, if tracing is on.
+		HTTPGRPCEnabled bool `envconfig:"GITNESS_HTTP_GRPC_TRACING_ENABLED"`
+		// RedisEnabled traces Redis commands and the event streams, if tracing is on.
+		RedisEnabled bool `envconfig:"GITNESS_REDIS_TRACING_ENABLED"`
+		// AppSpansEnabled traces background jobs, if tracing is on. Git commands are traced as part of a traced
+		// request or job.
+		AppSpansEnabled bool `envconfig:"GITNESS_APP_SPANS_TRACING_ENABLED"`
+	}
+
 	// URL defines the URLs via which the different parts of the service are reachable by.
 	URL struct {
 		// Base is used to generate external facing URLs in case they aren't provided explicitly.
@@ -290,6 +304,8 @@ type Config struct {
 		MinIdleConnections int    `envconfig:"GITNESS_REDIS_MIN_IDLE_CONNECTIONS"  default:"0"`
 		MaxConnections     int    `envconfig:"GITNESS_REDIS_MAX_CONNECTIONS"        default:"50"`
 		Password           string `envconfig:"GITNESS_REDIS_PASSWORD"`
+		SSLEnabled         bool   `envconfig:"GITNESS_REDIS_SSL_ENABLED"           default:"false"`
+		CertPath           string `envconfig:"GITNESS_REDIS_CERT_PATH"`
 		SentinelMode       bool   `envconfig:"GITNESS_REDIS_USE_SENTINEL"          default:"false"`
 		SentinelMaster     string `envconfig:"GITNESS_REDIS_SENTINEL_MASTER"`
 		SentinelEndpoint   string `envconfig:"GITNESS_REDIS_SENTINEL_ENDPOINT"`
@@ -389,6 +405,10 @@ type Config struct {
 		MergeabilityConcurrency int `envconfig:"GITNESS_PULLREQ_MERGEABILITY_CONCURRENCY" default:"3"`
 		// CodeCommentsConcurrency controls the number of concurrent workers processing code comment updates.
 		CodeCommentsConcurrency int `envconfig:"GITNESS_PULLREQ_CODE_COMMENTS_CONCURRENCY" default:"3"`
+		// CodeOwnerReevalEnabled turns on the re-evaluation of code owner recommendations on every push.
+		CodeOwnerReevalEnabled bool `envconfig:"GITNESS_PULLREQ_CODE_OWNER_REEVAL_ENABLED" default:"false"`
+		// CodeOwnerReevalMode is "strict" (owners are required) or "adaptive" (owners go through the agent).
+		CodeOwnerReevalMode string `envconfig:"GITNESS_PULLREQ_CODE_OWNER_REEVAL_MODE" default:"strict"`
 	}
 
 	AutoMerge struct {

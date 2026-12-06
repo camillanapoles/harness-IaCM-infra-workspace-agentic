@@ -63,6 +63,7 @@ var allPullReqActivityPayloads = func(
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadUserGroupReviewerAdd{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadReviewerDelete{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadUserGroupReviewerDelete{} },
+	func() PullReqActivityPayload { return &PullRequestActivityPayloadReviewerReRequest{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadBranchUpdate{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadBranchDelete{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadBranchRestore{} },
@@ -75,6 +76,7 @@ var allPullReqActivityPayloads = func(
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadAutoMergeDisabledBranchUpdate{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadMergeQueueAdd{} },
 	func() PullReqActivityPayload { return &PullRequestActivityPayloadMergeQueueRemove{} },
+	func() PullReqActivityPayload { return &PullRequestActivityPayloadCodeOwnerRecommendations{} },
 })
 
 // newPayloadForActivity returns a new payload instance for the requested activity type.
@@ -181,6 +183,23 @@ type PullRequestActivityPayloadUserGroupReviewerDelete struct {
 
 func (a *PullRequestActivityPayloadUserGroupReviewerDelete) ActivityType() enum.PullReqActivityType {
 	return enum.PullReqActivityTypeUserGroupReviewerDelete
+}
+
+// PullRequestActivityPayloadReviewerReRequest records that the review of a reviewer was re-requested.
+// Decision and CommitSHA describe the review that was re-requested, not the new state.
+//
+// An approval or a plain review is reset to pending. A change request is kept and keeps blocking the merge:
+// the reviewer is only notified, which is why an entry with the decision changes requested did not change any state.
+// SourceSHA is the head commit of the pull request when it was re-requested.
+type PullRequestActivityPayloadReviewerReRequest struct {
+	CommitSHA   string                     `json:"commit_sha"`
+	Decision    enum.PullReqReviewDecision `json:"decision"`
+	PrincipalID int64                      `json:"principal_id"`
+	SourceSHA   string                     `json:"source_sha,omitempty"`
+}
+
+func (a *PullRequestActivityPayloadReviewerReRequest) ActivityType() enum.PullReqActivityType {
+	return enum.PullReqActivityTypeReviewerReRequest
 }
 
 type PullRequestActivityPayloadBranchUpdate struct {
@@ -304,4 +323,26 @@ type PullRequestActivityPayloadMergeQueueRemove struct {
 
 func (a *PullRequestActivityPayloadMergeQueueRemove) ActivityType() enum.PullReqActivityType {
 	return enum.PullReqActivityTypeMergeQueueRemove
+}
+
+// CodeOwnerRecommendationChange is one code owner whose recommendation was added or removed by a push.
+type CodeOwnerRecommendationChange struct {
+	Owner PrincipalInfo `json:"owner"`
+	// UserGroup is the identifier of the user group the owner was resolved from, if any.
+	UserGroup string `json:"user_group,omitempty"`
+	// Pattern is the CODEOWNERS pattern that matched the changed files.
+	Pattern string                      `json:"pattern,omitempty"`
+	Kind    enum.ReviewerSuggestionKind `json:"kind,omitempty"`
+}
+
+// PullRequestActivityPayloadCodeOwnerRecommendations records which code owners a push started or stopped
+// recommending. There is one entry per push.
+type PullRequestActivityPayloadCodeOwnerRecommendations struct {
+	CommitSHA string                          `json:"commit_sha"`
+	Added     []CodeOwnerRecommendationChange `json:"added,omitempty"`
+	Removed   []CodeOwnerRecommendationChange `json:"removed,omitempty"`
+}
+
+func (a *PullRequestActivityPayloadCodeOwnerRecommendations) ActivityType() enum.PullReqActivityType {
+	return enum.PullReqActivityTypeCodeOwnerRecommendations
 }

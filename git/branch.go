@@ -22,7 +22,6 @@ import (
 	"github.com/harness/gitness/errors"
 	"github.com/harness/gitness/git/api"
 	"github.com/harness/gitness/git/check"
-	"github.com/harness/gitness/git/hook"
 	"github.com/harness/gitness/git/sha"
 
 	"github.com/rs/zerolog/log"
@@ -88,6 +87,8 @@ type ListBranchesParams struct {
 
 type ListBranchesOutput struct {
 	Branches []Branch
+	// IsLastPage reports that no branch exists after this page.
+	IsLastPage bool
 }
 
 func (s *Service) CreateBranch(ctx context.Context, params *CreateBranchParams) (*CreateBranchOutput, error) {
@@ -104,14 +105,9 @@ func (s *Service) CreateBranch(ctx context.Context, params *CreateBranchParams) 
 		return nil, fmt.Errorf("failed to get target commit: %w", err)
 	}
 
-	refUpdater, err := hook.CreateRefUpdater(repoPath, hook.WithHooks(s.hookClientFactory, params.EnvVars))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create ref updater to create the branch: %w", err)
-	}
-
 	branchRef := api.GetReferenceFromBranchName(params.BranchName)
 
-	err = refUpdater.DoOne(ctx, branchRef, sha.Nil, targetCommit.SHA)
+	err = s.updateRef(ctx, params.RepoUID, params.EnvVars, branchRef, sha.Nil, targetCommit.SHA)
 	if errors.IsConflict(err) {
 		return nil, errors.Conflictf("branch %q already exists", params.BranchName)
 	}
@@ -161,17 +157,10 @@ func (s *Service) DeleteBranch(ctx context.Context, params *DeleteBranchParams) 
 		return ErrNoParamsProvided
 	}
 
-	repoPath := getFullPathForRepo(s.reposRoot, params.RepoUID)
 	commitSha, _ := sha.NewOrEmpty(params.SHA)
-
-	refUpdater, err := hook.CreateRefUpdater(repoPath, hook.WithHooks(s.hookClientFactory, params.EnvVars))
-	if err != nil {
-		return fmt.Errorf("failed to create ref updater to create the branch: %w", err)
-	}
-
 	branchRef := api.GetReferenceFromBranchName(params.BranchName)
 
-	err = refUpdater.DoOne(ctx, branchRef, commitSha, sha.Nil)
+	err := s.updateRef(ctx, params.RepoUID, params.EnvVars, branchRef, commitSha, sha.Nil)
 	if errors.IsNotFound(err) {
 		return errors.NotFoundf("branch %q does not exist", params.BranchName)
 	}
@@ -199,6 +188,13 @@ func (s *Service) ListBranches(ctx context.Context, params *ListBranchesParams) 
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// The walk reads one past the page. Drop it before loading commits.
+	isLastPage := true
+	if params.PageSize > 0 && int32(len(gitBranches)) > params.PageSize { //nolint:gosec
+		isLastPage = false
+		gitBranches = gitBranches[:params.PageSize]
 	}
 
 	// get commits if needed (single call for perf savings: 1s-4s vs 5s-20s)
@@ -229,7 +225,8 @@ func (s *Service) ListBranches(ctx context.Context, params *ListBranchesParams) 
 	}
 
 	return &ListBranchesOutput{
-		Branches: branches,
+		Branches:   branches,
+		IsLastPage: isLastPage,
 	}, nil
 }
 
@@ -241,10 +238,12 @@ func (s *Service) listBranchesLoadReferenceData(
 	// TODO: can we be smarter with slice allocation
 	branches := make([]*api.Branch, 0, 16)
 	handler := listBranchesWalkReferencesHandler(&branches)
-	instructor, endsAfter, err := wrapInstructorWithOptionalPagination(
+	// one past the page, so ListBranches can set IsLastPage without a second walk
+	instructor, endsAfter, err := wrapInstructorPage(
 		api.DefaultInstructor, // branches only have one target type, default instructor is enough
 		filter.Page,
 		filter.PageSize,
+		1,
 	)
 	if err != nil {
 		return nil, errors.InvalidArgumentf("invalid pagination details: %v", err)

@@ -33,7 +33,6 @@ import (
 	"github.com/guregu/null"
 	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
-	"github.com/rs/zerolog/log"
 )
 
 var _ store.PullReqStore = (*PullReqStore)(nil)
@@ -83,11 +82,12 @@ type pullReq struct {
 	Title       string `db:"pullreq_title"`
 	Description string `db:"pullreq_description"`
 
-	SourceRepoID null.Int `db:"pullreq_source_repo_id"`
-	SourceBranch string   `db:"pullreq_source_branch"`
-	SourceSHA    string   `db:"pullreq_source_sha"`
-	TargetRepoID int64    `db:"pullreq_target_repo_id"`
-	TargetBranch string   `db:"pullreq_target_branch"`
+	SourceRepoID      null.Int `db:"pullreq_source_repo_id"`
+	SourceBranch      string   `db:"pullreq_source_branch"`
+	SourceSHA         string   `db:"pullreq_source_sha"`
+	SourceSHAPushedBy null.Int `db:"pullreq_source_sha_pushed_by"`
+	TargetRepoID      int64    `db:"pullreq_target_repo_id"`
+	TargetBranch      string   `db:"pullreq_target_branch"`
 
 	ActivitySeq int64 `db:"pullreq_activity_seq"`
 
@@ -134,6 +134,7 @@ const (
 		,pullreq_source_repo_id
 		,pullreq_source_branch
 		,pullreq_source_sha
+		,pullreq_source_sha_pushed_by
 		,pullreq_target_repo_id
 		,pullreq_target_branch
 		,pullreq_activity_seq
@@ -249,6 +250,7 @@ func (s *PullReqStore) Create(ctx context.Context, pr *types.PullReq) error {
 		,pullreq_source_repo_id
 		,pullreq_source_branch
 		,pullreq_source_sha
+		,pullreq_source_sha_pushed_by
 		,pullreq_target_repo_id
 		,pullreq_target_branch
 		,pullreq_activity_seq
@@ -288,6 +290,7 @@ func (s *PullReqStore) Create(ctx context.Context, pr *types.PullReq) error {
 		,:pullreq_source_repo_id
 		,:pullreq_source_branch
 		,:pullreq_source_sha
+		,:pullreq_source_sha_pushed_by
 		,:pullreq_target_repo_id
 		,:pullreq_target_branch
 		,:pullreq_activity_seq
@@ -343,6 +346,7 @@ func (s *PullReqStore) Update(ctx context.Context, pr *types.PullReq) error {
 		,pullreq_description = :pullreq_description
 		,pullreq_activity_seq = :pullreq_activity_seq
 		,pullreq_source_sha = :pullreq_source_sha
+		,pullreq_source_sha_pushed_by = :pullreq_source_sha_pushed_by
 		,pullreq_target_branch = :pullreq_target_branch
 		,pullreq_merged_by = :pullreq_merged_by
 		,pullreq_merged = :pullreq_merged
@@ -945,7 +949,8 @@ func (s *PullReqStore) applyFilter(stmt *squirrel.SelectBuilder, opts *types.Pul
 		*stmt = stmt.Where("act_com.pullreq_activity_deleted IS NULL")
 		*stmt = stmt.Where("(" +
 			"act_com.pullreq_activity_kind = '" + string(enum.PullReqActivityKindComment) + "' OR " +
-			"act_com.pullreq_activity_kind = '" + string(enum.PullReqActivityKindChangeComment) + "')")
+			"act_com.pullreq_activity_kind = '" + string(enum.PullReqActivityKindChangeComment) + "' OR " +
+			"act_com.pullreq_activity_kind = '" + string(enum.PullReqActivityKindReviewComment) + "')")
 		*stmt = stmt.Where("act_com.pullreq_activity_created_by = ?", opts.CommenterID)
 	}
 
@@ -963,7 +968,8 @@ func (s *PullReqStore) applyFilter(stmt *squirrel.SelectBuilder, opts *types.Pul
 		*stmt = stmt.Where("act_ment.pullreq_activity_deleted IS NULL")
 		*stmt = stmt.Where("(" +
 			"act_ment.pullreq_activity_kind = '" + string(enum.PullReqActivityKindComment) + "' OR " +
-			"act_ment.pullreq_activity_kind = '" + string(enum.PullReqActivityKindChangeComment) + "')")
+			"act_ment.pullreq_activity_kind = '" + string(enum.PullReqActivityKindChangeComment) + "' OR " +
+			"act_ment.pullreq_activity_kind = '" + string(enum.PullReqActivityKindReviewComment) + "')")
 
 		switch s.db.DriverName() {
 		case SqliteDriverName:
@@ -1037,6 +1043,7 @@ func mapPullReq(pr *pullReq) *types.PullReq {
 		SourceRepoID:            pr.SourceRepoID.Ptr(),
 		SourceBranch:            pr.SourceBranch,
 		SourceSHA:               pr.SourceSHA,
+		SourceSHAPushedBy:       pr.SourceSHAPushedBy.Ptr(),
 		TargetRepoID:            pr.TargetRepoID,
 		TargetBranch:            pr.TargetBranch,
 		ActivitySeq:             pr.ActivitySeq,
@@ -1091,6 +1098,7 @@ func mapInternalPullReq(pr *types.PullReq) *pullReq {
 		SourceRepoID:            null.IntFromPtr(pr.SourceRepoID),
 		SourceBranch:            pr.SourceBranch,
 		SourceSHA:               pr.SourceSHA,
+		SourceSHAPushedBy:       null.IntFromPtr(pr.SourceSHAPushedBy),
 		TargetRepoID:            pr.TargetRepoID,
 		TargetBranch:            pr.TargetBranch,
 		ActivitySeq:             pr.ActivitySeq,
@@ -1118,23 +1126,29 @@ func mapInternalPullReq(pr *types.PullReq) *pullReq {
 func (s *PullReqStore) mapPullReq(ctx context.Context, pr *pullReq) *types.PullReq {
 	m := mapPullReq(pr)
 
-	var author, merger *types.PrincipalInfo
-	var err error
-
-	author, err = s.pCache.Get(ctx, pr.CreatedBy)
-	if err != nil {
-		log.Ctx(ctx).Err(err).Msg("failed to load PR author")
+	// The author and the merger are loaded in one batch: two sequential lookups cost two round
+	// trips and expose two separate windows in which the request can be cancelled.
+	ids := make([]int64, 0, 2)
+	ids = append(ids, pr.CreatedBy)
+	if pr.MergedBy.Valid {
+		ids = append(ids, pr.MergedBy.Int64)
 	}
-	if author != nil {
+
+	// A lookup that failed for one principal still carries the other, so the error is reported and
+	// the principals that did come back are attached.
+	infoMap, err := s.pCache.Map(ctx, ids)
+	if err != nil {
+		logPrincipalLoadError(ctx, err, "failed to load PR principal infos")
+	}
+
+	if author, ok := infoMap[pr.CreatedBy]; ok {
 		m.Author = *author
 	}
 
 	if pr.MergedBy.Valid {
-		merger, err = s.pCache.Get(ctx, pr.MergedBy.Int64)
-		if err != nil {
-			log.Ctx(ctx).Err(err).Msg("failed to load PR merger")
+		if merger, ok := infoMap[pr.MergedBy.Int64]; ok {
+			m.Merger = merger
 		}
-		m.Merger = merger
 	}
 
 	return m

@@ -32,6 +32,9 @@ type CreatedPayload struct {
 	SourceSHA            string  `json:"source_sha"`
 	ReviewerIDs          []int64 `json:"reviewer_ids"`
 	UserGroupReviewerIDs []int64 `json:"usergroup_reviewer_ids,omitempty"`
+	// ReviewerTypeByID maps each user reviewer ID to how the reviewer was added
+	// (requested / code_owners / default). Absent entries fall back to generic wording.
+	ReviewerTypeByID map[int64]enum.PullReqReviewerType `json:"reviewer_type_by_id,omitempty"`
 }
 
 func (r *Reporter) Created(ctx context.Context, payload *CreatedPayload) {
@@ -203,4 +206,32 @@ func (r *Reader) RegisterMergeCheckSucceeded(
 	opts ...events.HandlerOption,
 ) error {
 	return events.ReaderRegisterEvent(r.innerReader, MergeCheckSucceededEvent, fn, opts...)
+}
+
+const DraftChangedEvent events.EventType = "draft-changed"
+
+type DraftChangedPayload struct {
+	Base
+	IsDraft bool `json:"is_draft"`
+}
+
+func (r *Reporter) DraftChanged(ctx context.Context, payload *DraftChangedPayload) {
+	if payload == nil {
+		return
+	}
+
+	eventID, err := events.ReporterSendEvent(r.innerReporter, ctx, DraftChangedEvent, payload)
+	if err != nil {
+		log.Ctx(ctx).Err(err).Msgf("failed to send pull request draft changed event")
+		return
+	}
+
+	log.Ctx(ctx).Debug().Msgf("reported pull request draft changed event with id '%s'", eventID)
+}
+
+func (r *Reader) RegisterDraftChanged(
+	fn events.HandlerFunc[*DraftChangedPayload],
+	opts ...events.HandlerOption,
+) error {
+	return events.ReaderRegisterEvent(r.innerReader, DraftChangedEvent, fn, opts...)
 }
