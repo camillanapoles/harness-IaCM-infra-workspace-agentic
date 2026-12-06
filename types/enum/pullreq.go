@@ -109,6 +109,7 @@ const (
 	PullReqActivityTypeUserGroupReviewerAdd            PullReqActivityType = "user-group-reviewer-add"
 	PullReqActivityTypeReviewerDelete                  PullReqActivityType = "reviewer-delete"
 	PullReqActivityTypeUserGroupReviewerDelete         PullReqActivityType = "user-group-reviewer-delete"
+	PullReqActivityTypeReviewerReRequest               PullReqActivityType = "reviewer-re-request"
 	PullReqActivityTypeBranchUpdate                    PullReqActivityType = "branch-update"
 	PullReqActivityTypeBranchDelete                    PullReqActivityType = "branch-delete"
 	PullReqActivityTypeBranchRestore                   PullReqActivityType = "branch-restore"
@@ -121,6 +122,7 @@ const (
 	PullReqActivityTypeMergeQueueAdd                   PullReqActivityType = "merge-queue-added"
 	PullReqActivityTypeMergeQueueRemove                PullReqActivityType = "merge-queue-removed"
 	PullReqActivityTypeTargetBranchDeleted             PullReqActivityType = "target-branch-deleted"
+	PullReqActivityTypeCodeOwnerRecommendations        PullReqActivityType = "code-owner-recommendations"
 )
 
 var pullReqActivityTypes = sortEnum([]PullReqActivityType{
@@ -133,6 +135,7 @@ var pullReqActivityTypes = sortEnum([]PullReqActivityType{
 	PullReqActivityTypeUserGroupReviewerAdd,
 	PullReqActivityTypeReviewerDelete,
 	PullReqActivityTypeUserGroupReviewerDelete,
+	PullReqActivityTypeReviewerReRequest,
 	PullReqActivityTypeBranchUpdate,
 	PullReqActivityTypeBranchDelete,
 	PullReqActivityTypeBranchRestore,
@@ -145,6 +148,7 @@ var pullReqActivityTypes = sortEnum([]PullReqActivityType{
 	PullReqActivityTypeMergeQueueAdd,
 	PullReqActivityTypeMergeQueueRemove,
 	PullReqActivityTypeTargetBranchDeleted,
+	PullReqActivityTypeCodeOwnerRecommendations,
 })
 
 // PullReqActivityKind defines kind of pull request activity system message.
@@ -167,13 +171,20 @@ const (
 	PullReqActivityKindSystem        PullReqActivityKind = "system"
 	PullReqActivityKindComment       PullReqActivityKind = "comment"
 	PullReqActivityKindChangeComment PullReqActivityKind = "change-comment"
+	PullReqActivityKindReviewComment PullReqActivityKind = "review-comment"
 )
 
 var pullReqActivityKinds = sortEnum([]PullReqActivityKind{
 	PullReqActivityKindSystem,
 	PullReqActivityKindComment,
 	PullReqActivityKindChangeComment,
+	PullReqActivityKindReviewComment,
 })
+
+// CanBeCodeComment returns true if comments of the kind can be placed on lines of code.
+func (k PullReqActivityKind) CanBeCodeComment() bool {
+	return k == PullReqActivityKindChangeComment || k == PullReqActivityKindReviewComment
+}
 
 // PullReqCommentStatus defines status of a pull request comment.
 type PullReqCommentStatus string

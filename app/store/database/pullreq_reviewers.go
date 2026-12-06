@@ -28,7 +28,6 @@ import (
 	"github.com/guregu/null"
 	"github.com/jmoiron/sqlx"
 	"github.com/pkg/errors"
-	"github.com/rs/zerolog/log"
 )
 
 var _ store.PullReqReviewerStore = (*PullReqReviewerStore)(nil)
@@ -172,6 +171,43 @@ func (s *PullReqReviewerStore) Update(ctx context.Context, v *types.PullReqRevie
 	return nil
 }
 
+// ResetDecision sets an approval or a plain review back to pending. A change request is never reset.
+// It returns true only if this call changed the row.
+func (s *PullReqReviewerStore) ResetDecision(ctx context.Context, prID, principalID int64) (bool, error) {
+	const sqlQuery = `
+	UPDATE pullreq_reviewers
+	SET
+		 pullreq_reviewer_updated = $1
+		,pullreq_reviewer_review_decision = $2
+		,pullreq_reviewer_sha = ''
+		,pullreq_reviewer_latest_review_id = NULL
+	WHERE pullreq_reviewer_pullreq_id = $3 AND
+	      pullreq_reviewer_principal_id = $4 AND
+	      pullreq_reviewer_review_decision <> $5 AND
+	      pullreq_reviewer_review_decision <> $6`
+
+	db := dbtx.GetAccessor(ctx, s.db)
+
+	result, err := db.ExecContext(ctx, sqlQuery,
+		time.Now().UnixMilli(),
+		enum.PullReqReviewDecisionPending,
+		prID,
+		principalID,
+		enum.PullReqReviewDecisionPending,
+		enum.PullReqReviewDecisionChangeReq,
+	)
+	if err != nil {
+		return false, database.ProcessSQLErrorf(ctx, err, "Failed to reset pull request reviewer decision")
+	}
+
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, database.ProcessSQLErrorf(ctx, err, "Failed to get number of reset pull request reviewers")
+	}
+
+	return count > 0, nil
+}
+
 // Delete deletes the pull request reviewer.
 func (s *PullReqReviewerStore) Delete(ctx context.Context, prID, reviewerID int64) error {
 	const sqlQuery = `
@@ -286,19 +322,20 @@ func (s *PullReqReviewerStore) mapPullReqReviewer(ctx context.Context, v *pullRe
 		SHA:            v.SHA,
 	}
 
-	addedBy, err := s.pCache.Get(ctx, v.CreatedBy)
+	// Both principals are loaded in one batch: two sequential lookups cost two round trips and
+	// expose two separate windows in which the request can be cancelled.
+	// A lookup that failed for one principal still carries the other, so the error is reported and
+	// the principals that did come back are attached.
+	infoMap, err := s.pCache.Map(ctx, []int64{v.CreatedBy, v.PrincipalID})
 	if err != nil {
-		log.Ctx(ctx).Err(err).Msg("failed to load PR reviewer addedBy")
+		logPrincipalLoadError(ctx, err, "failed to load PR reviewer principal infos")
 	}
-	if addedBy != nil {
+
+	if addedBy, ok := infoMap[v.CreatedBy]; ok {
 		m.AddedBy = *addedBy
 	}
 
-	reviewer, err := s.pCache.Get(ctx, v.PrincipalID)
-	if err != nil {
-		log.Ctx(ctx).Err(err).Msg("failed to load PR reviewer principal")
-	}
-	if reviewer != nil {
+	if reviewer, ok := infoMap[v.PrincipalID]; ok {
 		m.Reviewer = *reviewer
 	}
 

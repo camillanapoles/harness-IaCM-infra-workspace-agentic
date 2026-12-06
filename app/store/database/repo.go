@@ -320,7 +320,6 @@ func (s *RepoStore) Update(ctx context.Context, repo *types.Repository) error {
 			 repo_version = :repo_version
 			,repo_updated = :repo_updated
 			,repo_deleted = :repo_deleted
-			,repo_last_git_push = :repo_last_git_push
 			,repo_parent_id = :repo_parent_id
 			,repo_uid = :repo_uid
 			,repo_git_uid = :repo_git_uid
@@ -405,6 +404,34 @@ func (s *RepoStore) UpdateSize(ctx context.Context, id int64, sizeInKiB, lfsSize
 
 	if count == 0 {
 		return fmt.Errorf("repo %d size not updated: %w", id, gitness_store.ErrResourceNotFound)
+	}
+
+	return nil
+}
+
+// UpdateLastGITPush moves repo_last_git_push forward without bumping repo_version.
+// A missing or deleted repo is not an error: the caller retries on real failures only.
+func (s *RepoStore) UpdateLastGITPush(ctx context.Context, repoID int64, pushedAt int64) error {
+	// sqlite tests have no GREATEST; MAX is the two-arg equivalent.
+	pushExpr := "MAX(repo_last_git_push, ?)"
+	if s.db.DriverName() == PostgresDriverName {
+		pushExpr = "GREATEST(repo_last_git_push, ?)"
+	}
+
+	stmt := database.Builder.
+		Update("repositories").
+		Set("repo_last_git_push", squirrel.Expr(pushExpr, pushedAt)).
+		Where("repo_id = ? AND repo_deleted IS NULL", repoID)
+
+	sqlQuery, args, err := stmt.ToSql()
+	if err != nil {
+		return errors.Wrap(err, "Failed to create sql query")
+	}
+
+	db := dbtx.GetAccessor(ctx, s.db)
+
+	if _, err = db.ExecContext(ctx, sqlQuery, args...); err != nil {
+		return database.ProcessSQLErrorf(ctx, err, "Failed to update last git push time")
 	}
 
 	return nil
@@ -517,13 +544,15 @@ func (s *RepoStore) updateOptLock(
 
 // SoftDelete deletes a repo softly by setting the deleted timestamp.
 func (s *RepoStore) SoftDelete(ctx context.Context, repo *types.Repository, deletedAt int64) error {
-	_, err := s.UpdateOptLock(ctx, repo, func(r *types.Repository) error {
+	updated, err := s.UpdateOptLock(ctx, repo, func(r *types.Repository) error {
 		r.Deleted = &deletedAt
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("failed to soft delete repo: %w", err)
 	}
+	// Callers (e.g. the soft-delete event) read Deleted and Version from the repo they passed in.
+	*repo = *updated
 	return nil
 }
 
@@ -1310,7 +1339,51 @@ func applyQueryFilter(
 			Where("favorite_repos.favorite_principal_id = ?", *filter.OnlyFavoritesFor)
 	}
 
+	stmt = applyRepoTypeFilter(stmt, filter.Types)
+
+	stmt = applyLanguageFilter(stmt, filter.Languages)
+
 	return applyTagsFilter(stmt, filter, driverName)
+}
+
+// applyLanguageFilter keeps repositories using at least one of the requested
+// languages. Empty list keeps all; matching is case-insensitive and ORed.
+func applyLanguageFilter(stmt squirrel.SelectBuilder, languages []string) squirrel.SelectBuilder {
+	if len(languages) == 0 {
+		return stmt
+	}
+
+	placeholders := make([]string, len(languages))
+	args := make([]any, len(languages))
+	for i, language := range languages {
+		placeholders[i] = "?"
+		args[i] = strings.ToLower(language)
+	}
+
+	expr := "EXISTS (SELECT 1 FROM repo_languages" +
+		" WHERE repo_lang_repo_id = repositories.repo_id" +
+		" AND LOWER(repo_lang_language) IN (" + strings.Join(placeholders, ",") + "))"
+
+	return stmt.Where(squirrel.Expr(expr, args...))
+}
+
+// applyRepoTypeFilter limits the query to the requested types.
+// An empty list leaves every type in place. Native repositories are stored with a null type.
+func applyRepoTypeFilter(stmt squirrel.SelectBuilder, repoTypes []enum.RepoType) squirrel.SelectBuilder {
+	if len(repoTypes) == 0 {
+		return stmt
+	}
+
+	ors := make(squirrel.Or, 0, len(repoTypes))
+	for _, repoType := range repoTypes {
+		if repoType == enum.RepoTypeNormal {
+			ors = append(ors, squirrel.Expr("COALESCE(repo_type, '') = ''"))
+			continue
+		}
+		ors = append(ors, squirrel.Eq{"repo_type": repoType})
+	}
+
+	return stmt.Where(ors)
 }
 
 func applyTagsFilter(

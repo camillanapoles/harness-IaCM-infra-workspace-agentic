@@ -125,6 +125,14 @@ type reviewerListPullReqRequest struct {
 	pullReqRequest
 }
 
+type watchPullReqRequest struct {
+	pullReqRequest
+}
+
+type watcherListPullReqRequest struct {
+	pullReqRequest
+}
+
 type reviewerDeletePullReqRequest struct {
 	pullReqRequest
 	PullReqReviewerID int64 `path:"pullreq_reviewer_id"`
@@ -721,6 +729,9 @@ func pullReqOperations(reflector *openapi3.Reflector) {
 
 	reviewerAdd := openapi3.Operation{}
 	reviewerAdd.WithTags("pullreq")
+	reviewerAdd.WithDescription("Adds a reviewer to the pull request. If the reviewer already submitted a review, " +
+		"the review is re-requested: an approval or a plain review is reset to pending, a change request is kept " +
+		"and the reviewer is only notified.")
 	reviewerAdd.WithMapOfAnything(map[string]any{"operationId": "reviewerAddPullReq"})
 	_ = reflector.SetRequest(&reviewerAdd, new(reviewerAddPullReqRequest), http.MethodPut)
 	_ = reflector.SetJSONResponse(&reviewerAdd, new(types.PullReqReviewer), http.StatusOK)
@@ -754,6 +765,45 @@ func pullReqOperations(reflector *openapi3.Reflector) {
 	_ = reflector.SetJSONResponse(&reviewerDelete, new(usererror.Error), http.StatusForbidden)
 	_ = reflector.Spec.AddOperation(http.MethodDelete,
 		"/repos/{repo_ref}/pullreq/{pullreq_number}/reviewers/{pullreq_reviewer_id}", reviewerDelete)
+
+	watch := openapi3.Operation{}
+	watch.WithTags("pullreq")
+	watch.WithMapOfAnything(map[string]any{"operationId": "watchPullReq"})
+	_ = reflector.SetRequest(&watch, new(watchPullReqRequest), http.MethodPut)
+	_ = reflector.SetJSONResponse(&watch, nil, http.StatusNoContent)
+	_ = reflector.SetJSONResponse(&watch, new(usererror.Error), http.StatusBadRequest)
+	_ = reflector.SetJSONResponse(&watch, new(usererror.Error), http.StatusInternalServerError)
+	_ = reflector.SetJSONResponse(&watch, new(usererror.Error), http.StatusUnauthorized)
+	_ = reflector.SetJSONResponse(&watch, new(usererror.Error), http.StatusForbidden)
+	_ = reflector.SetJSONResponse(&watch, new(usererror.Error), http.StatusNotFound)
+	_ = reflector.Spec.AddOperation(http.MethodPut,
+		"/repos/{repo_ref}/pullreq/{pullreq_number}/watch", watch)
+
+	unwatch := openapi3.Operation{}
+	unwatch.WithTags("pullreq")
+	unwatch.WithMapOfAnything(map[string]any{"operationId": "unwatchPullReq"})
+	_ = reflector.SetRequest(&unwatch, new(watchPullReqRequest), http.MethodDelete)
+	_ = reflector.SetJSONResponse(&unwatch, nil, http.StatusNoContent)
+	_ = reflector.SetJSONResponse(&unwatch, new(usererror.Error), http.StatusBadRequest)
+	_ = reflector.SetJSONResponse(&unwatch, new(usererror.Error), http.StatusInternalServerError)
+	_ = reflector.SetJSONResponse(&unwatch, new(usererror.Error), http.StatusUnauthorized)
+	_ = reflector.SetJSONResponse(&unwatch, new(usererror.Error), http.StatusForbidden)
+	_ = reflector.SetJSONResponse(&unwatch, new(usererror.Error), http.StatusNotFound)
+	_ = reflector.Spec.AddOperation(http.MethodDelete,
+		"/repos/{repo_ref}/pullreq/{pullreq_number}/watch", unwatch)
+
+	watcherList := openapi3.Operation{}
+	watcherList.WithTags("pullreq")
+	watcherList.WithMapOfAnything(map[string]any{"operationId": "watcherListPullReq"})
+	_ = reflector.SetRequest(&watcherList, new(watcherListPullReqRequest), http.MethodGet)
+	_ = reflector.SetJSONResponse(&watcherList, new([]*types.PullReqWatcher), http.StatusOK)
+	_ = reflector.SetJSONResponse(&watcherList, new(usererror.Error), http.StatusBadRequest)
+	_ = reflector.SetJSONResponse(&watcherList, new(usererror.Error), http.StatusInternalServerError)
+	_ = reflector.SetJSONResponse(&watcherList, new(usererror.Error), http.StatusUnauthorized)
+	_ = reflector.SetJSONResponse(&watcherList, new(usererror.Error), http.StatusForbidden)
+	_ = reflector.SetJSONResponse(&watcherList, new(usererror.Error), http.StatusNotFound)
+	_ = reflector.Spec.AddOperation(http.MethodGet,
+		"/repos/{repo_ref}/pullreq/{pullreq_number}/watchers", watcherList)
 
 	reviewSubmit := openapi3.Operation{}
 	reviewSubmit.WithTags("pullreq")
@@ -1174,7 +1224,7 @@ func pullReqOperations(reflector *openapi3.Reflector) {
 	opSuggestReviewersBatch.WithTags("pullreq")
 	opSuggestReviewersBatch.WithMapOfAnything(map[string]any{"operationId": "suggestReviewersBatch"})
 	_ = reflector.SetRequest(&opSuggestReviewersBatch, new(pullReqSuggestReviewersBatchRequest), http.MethodPost)
-	_ = reflector.SetJSONResponse(&opSuggestReviewersBatch, nil, http.StatusOK)
+	_ = reflector.SetJSONResponse(&opSuggestReviewersBatch, new(pullreqservice.ReviewerSuggestBatchOutput), http.StatusOK)
 	_ = reflector.SetJSONResponse(&opSuggestReviewersBatch, new(usererror.Error), http.StatusBadRequest)
 	_ = reflector.SetJSONResponse(&opSuggestReviewersBatch, new(usererror.Error), http.StatusInternalServerError)
 	_ = reflector.SetJSONResponse(&opSuggestReviewersBatch, new(usererror.Error), http.StatusUnauthorized)

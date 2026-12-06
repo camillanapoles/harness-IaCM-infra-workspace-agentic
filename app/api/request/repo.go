@@ -27,8 +27,10 @@ import (
 const (
 	PathParamRepoRef        = "repo_ref"
 	QueryParamOnlyFavorites = "only_favorites"
+	QueryParamRepoType      = "repo_type"
 	QueryParamTag           = "tag"
 	QueryParamRepoPath      = "repo_path"
+	QueryParamLanguage      = "language"
 )
 
 func GetRepoRefFromPath(r *http.Request) (string, error) {
@@ -50,6 +52,34 @@ func ParseSortRepo(r *http.Request) enum.RepoAttr {
 // ParseOnlyFavoritesFromQuery extracts the only_favorites option from the URL.
 func ParseOnlyFavoritesFromQuery(r *http.Request) (bool, error) {
 	return QueryParamAsBoolOrDefault(r, QueryParamOnlyFavorites, false)
+}
+
+// parseRepoTypes extracts the repository types from the url.
+// An empty value selects native repositories. Unknown values are ignored.
+// The parameter is omitted from the filter when it is absent, so every type is returned.
+func parseRepoTypes(r *http.Request) []enum.RepoType {
+	strTypes, ok := QueryParamList(r, QueryParamRepoType)
+	if !ok {
+		return nil
+	}
+
+	m := make(map[enum.RepoType]struct{})
+	for _, s := range strTypes {
+		if repoType, valid := enum.RepoType(s).Sanitize(); valid {
+			m[repoType] = struct{}{}
+		}
+	}
+
+	if len(m) == 0 {
+		return nil
+	}
+
+	repoTypes := make([]enum.RepoType, 0, len(m))
+	for repoType := range m {
+		repoTypes = append(repoTypes, repoType)
+	}
+
+	return repoTypes
 }
 
 func ParseTagsFromQuery(r *http.Request) map[string][]string {
@@ -83,6 +113,33 @@ func ParseTagsFromQuery(r *http.Request) map[string][]string {
 	}
 
 	return result
+}
+
+// parseLanguagesFromQuery extracts the programming languages from the url.
+// The parameter may be repeated. Values are trimmed, empties dropped, and
+// duplicates removed. The parameter is omitted from the filter when absent,
+// so every language is returned.
+func parseLanguagesFromQuery(r *http.Request) []string {
+	langs, ok := QueryParamList(r, QueryParamLanguage)
+	if !ok {
+		return nil
+	}
+
+	result := make([]string, 0, len(langs))
+	for _, l := range langs {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		result = append(result, l)
+	}
+
+	if len(result) == 0 {
+		return nil
+	}
+
+	slices.Sort(result)
+	return slices.Compact(result)
 }
 
 // ParseRepoFilter extracts the repository filter from the url.
@@ -137,6 +194,8 @@ func ParseRepoFilter(r *http.Request, session *auth.Session) (*types.RepoFilter,
 		DeletedAt:         deletedAt,
 		DeletedBeforeOrAt: deletedBeforeOrAt,
 		OnlyFavoritesFor:  onlyFavoritesFor,
+		Types:             parseRepoTypes(r),
 		Tags:              ParseTagsFromQuery(r),
+		Languages:         parseLanguagesFromQuery(r),
 	}, nil
 }

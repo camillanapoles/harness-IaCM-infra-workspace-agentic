@@ -89,7 +89,7 @@ func TestRefUpdaterOptions(t *testing.T) {
 			u, err := CreateRefUpdater(repoPath, opts...)
 			require.NoError(t, err)
 
-			err = u.DoOne(context.Background(), testBranchRef, sha.Nil, commitSHA)
+			err = doOne(context.Background(), u, testBranchRef, sha.Nil, commitSHA)
 			require.NoError(t, err)
 
 			require.Equal(t, test.wantEvents, client.events)
@@ -240,7 +240,7 @@ func TestRefUpdaterDo(t *testing.T) {
 			u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
 			require.NoError(t, err)
 
-			err = u.Do(context.Background(), r.updates(test.changes))
+			err = doAll(context.Background(), u, r.updates(test.changes))
 			require.NoError(t, err)
 
 			require.Equal(t, test.wantRefs, r.refs())
@@ -266,13 +266,13 @@ func TestRefUpdaterDoWithoutRefs(t *testing.T) {
 	u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
 	require.NoError(t, err)
 
-	require.NoError(t, u.Do(context.Background(), nil))
+	require.NoError(t, doAll(context.Background(), u, nil))
 	require.Empty(t, u.Refs())
 	require.Empty(t, client.events)
 	require.Equal(t, map[string]string{}, r.refs())
 
 	// the updater is finished
-	require.Error(t, u.Post(context.Background()))
+	require.Error(t, callPost(context.Background(), u))
 }
 
 func TestRefUpdaterAlternateObjectDirs(t *testing.T) {
@@ -284,9 +284,9 @@ func TestRefUpdaterAlternateObjectDirs(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, u.Init(ctx, []ReferenceUpdate{{Ref: testBranchRef, Old: sha.Nil, New: r.c1}}))
-	require.NoError(t, u.Pre(ctx, "/pre/dir1", "/pre/dir2"))
+	require.NoError(t, callPre(ctx, u, "/pre/dir1", "/pre/dir2"))
 	require.NoError(t, u.UpdateRef(ctx))
-	require.NoError(t, u.Post(ctx, "/post/dir"))
+	require.NoError(t, callPost(ctx, u, "/post/dir"))
 
 	require.Equal(t, []string{"/pre/dir1", "/pre/dir2"}, client.preInputs[0].Environment.AlternateObjectDirs)
 	require.Equal(t, []string{"/post/dir"}, client.postInputs[0].Environment.AlternateObjectDirs)
@@ -315,7 +315,7 @@ func TestRefUpdaterPreReceiveBlocked(t *testing.T) {
 			u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
 			require.NoError(t, err)
 
-			err = u.DoOne(ctx, testBranchRef, r.c1, r.c2)
+			err = doOne(ctx, u, testBranchRef, r.c1, r.c2)
 			require.Error(t, err)
 			require.True(t, errors.IsUnprocessableEntity(err), "unexpected error: %v", err)
 			require.ErrorContains(t, err, blockMsg)
@@ -334,7 +334,7 @@ func TestRefUpdaterPreReceiveBlocked(t *testing.T) {
 			// a blocked update can't be forced by calling the following steps
 			require.Error(t, u.UpdateRef(ctx))
 			require.Error(t, u.SkipUpdateRef(ctx))
-			require.Error(t, u.Post(ctx))
+			require.Error(t, callPost(ctx, u))
 			require.Equal(t, map[string]string{testBranchRef: "c1"}, r.refs())
 			require.Equal(t, []string{"pre"}, client.events)
 		})
@@ -349,7 +349,7 @@ func TestRefUpdaterPreReceiveCallFailure(t *testing.T) {
 	u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
 	require.NoError(t, err)
 
-	err = u.DoOne(context.Background(), testBranchRef, sha.Nil, r.c1)
+	err = doOne(context.Background(), u, testBranchRef, sha.Nil, r.c1)
 	require.ErrorIs(t, err, callErr)
 
 	require.Equal(t, map[string]string{}, r.refs())
@@ -385,7 +385,7 @@ func TestRefUpdaterPostReceiveFailure(t *testing.T) {
 			u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: test.client}, nil))
 			require.NoError(t, err)
 
-			err = u.DoOne(ctx, testBranchRef, sha.Nil, r.c1)
+			err = doOne(ctx, u, testBranchRef, sha.Nil, r.c1)
 			require.ErrorContains(t, err, test.wantErr)
 
 			// post-receive runs after the update, so the reference has been changed already
@@ -453,7 +453,7 @@ func TestRefUpdaterUpdateRefFailure(t *testing.T) {
 			u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
 			require.NoError(t, err)
 
-			err = u.Do(ctx, r.updates(test.changes))
+			err = doAll(ctx, u, r.updates(test.changes))
 			require.Error(t, err)
 			require.True(t, test.check(err), "unexpected error: %v", err)
 
@@ -461,10 +461,58 @@ func TestRefUpdaterUpdateRefFailure(t *testing.T) {
 
 			// post-receive hook must not be called for an update that didn't happen
 			require.Equal(t, []string{"pre"}, client.events)
-			require.Error(t, u.Post(ctx))
+			require.Error(t, callPost(ctx, u))
 			require.Equal(t, []string{"pre"}, client.events)
 		})
 	}
+}
+
+func TestIsSHAMismatchError(t *testing.T) {
+	// The error of a lost compare-and-swap has to stay detectable after it was wrapped, and after it
+	// crossed a service boundary, where only its status and message survive.
+	wrapped := fmt.Errorf("failed to merge pull request: %w",
+		errors.PreconditionFailedf(SHAMismatchErrorMsg+": %s", "exit status 128: fatal: commit: "+
+			"cannot lock ref 'refs/heads/main': is at c1 but expected c2"))
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil},
+		{name: "unrelated error", err: errors.New("something else")},
+		{
+			name: "message without the precondition failed status",
+			err:  errors.New(SHAMismatchErrorMsg + ": cannot lock ref"),
+		},
+		{
+			name: "precondition failed without the message",
+			err:  errors.PreconditionFailed("head branch is on a different SHA"),
+		},
+		{name: "wrapped", err: wrapped, want: true},
+		{
+			name: "returned over rpc",
+			err:  errors.Format(errors.StatusPreconditionFailed, "%s", errors.Message(wrapped)),
+			want: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.want, IsSHAMismatchError(test.err))
+		})
+	}
+
+	t.Run("error produced by git", func(t *testing.T) {
+		r := newTestRepo(t)
+		r.setRefs(map[string]string{testBranchRef: "c2"})
+
+		u, err := CreateRefUpdater(r.path)
+		require.NoError(t, err)
+
+		err = doAll(context.Background(), u, r.updates([]refChange{{testBranchRef, "c1", "c3"}}))
+		require.True(t, IsSHAMismatchError(err), "unexpected error: %v", err)
+	})
 }
 
 func TestRefUpdaterSkipUpdateRef(t *testing.T) {
@@ -492,18 +540,18 @@ func TestRefUpdaterSkipUpdateRef(t *testing.T) {
 			require.NoError(t, err)
 
 			require.NoError(t, u.Init(ctx, []ReferenceUpdate{{Ref: testBranchRef, Old: sha.Nil, New: r.c1}}))
-			require.NoError(t, u.Pre(ctx))
+			require.NoError(t, callPre(ctx, u))
 			require.NoError(t, u.SkipUpdateRef(ctx))
 
 			// the reference isn't touched, but the hook still has to be called
 			require.Equal(t, map[string]string{}, r.refs())
 
-			require.NoError(t, u.Post(ctx))
+			require.NoError(t, callPost(ctx, u))
 			require.Equal(t, map[string]string{}, r.refs())
 			require.Equal(t, test.wantEvents, client.events)
 
 			// the updater is finished
-			require.Error(t, u.Post(ctx))
+			require.Error(t, callPost(ctx, u))
 			require.Error(t, u.SkipUpdateRef(ctx))
 		})
 	}
@@ -574,13 +622,13 @@ func TestRefUpdaterOperationOrder(t *testing.T) {
 					case stepInit:
 						return u.Init(ctx, []ReferenceUpdate{{Ref: ref, Old: sha.Nil, New: r.c1}})
 					case stepPre:
-						return u.Pre(ctx)
+						return callPre(ctx, u)
 					case stepUpd:
 						return u.UpdateRef(ctx)
 					case stepSkip:
 						return u.SkipUpdateRef(ctx)
 					case stepPost:
-						return u.Post(ctx)
+						return callPost(ctx, u)
 					}
 					t.Fatalf("unknown step %q", step)
 					return nil
@@ -604,11 +652,189 @@ func TestRefUpdaterNilReceiver(t *testing.T) {
 
 	var u *RefUpdater
 
-	require.NoError(t, u.Pre(ctx))
+	out, err := u.Pre(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Output{}, out)
+
 	require.NoError(t, u.UpdateRef(ctx))
 	require.NoError(t, u.SkipUpdateRef(ctx))
-	require.NoError(t, u.Post(ctx))
+
+	out, err = u.Post(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Output{}, out)
+
 	require.Nil(t, u.Refs())
+}
+
+func TestRefUpdaterHookOutput(t *testing.T) {
+	const (
+		blockMsg = "branch is protected"
+		postMsg  = "post-receive failed"
+	)
+
+	violations := json.RawMessage(`[{"rule":"protect-main"}]`)
+
+	// newUpdater creates a RefUpdater with the provided client and initializes it with a creation of a branch.
+	newUpdater := func(t *testing.T, client *recordingClient) *RefUpdater {
+		t.Helper()
+
+		r := newTestRepo(t)
+
+		u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
+		require.NoError(t, err)
+
+		refs := []ReferenceUpdate{{Ref: testBranchRef, Old: sha.Nil, New: r.c1}}
+		require.NoError(t, u.Init(context.Background(), refs))
+
+		return u
+	}
+
+	t.Run("messages are returned", func(t *testing.T) {
+		ctx := context.Background()
+		client := &recordingClient{
+			preOutput:  Output{Messages: []string{"pre message"}},
+			postOutput: Output{Messages: []string{"post message 1", "post message 2"}},
+		}
+		u := newUpdater(t, client)
+
+		out, err := u.Pre(ctx)
+		require.NoError(t, err)
+		require.Equal(t, client.preOutput, out)
+
+		require.NoError(t, u.UpdateRef(ctx))
+
+		out, err = u.Post(ctx)
+		require.NoError(t, err)
+		require.Equal(t, client.postOutput, out)
+	})
+
+	t.Run("messages are returned along with the pre-receive error", func(t *testing.T) {
+		msg := blockMsg
+		client := &recordingClient{
+			preOutput: Output{Messages: []string{"blocked message"}, Error: &msg, RuleViolations: violations},
+		}
+		u := newUpdater(t, client)
+
+		out, err := u.Pre(context.Background())
+		require.Error(t, err)
+		require.True(t, errors.IsUnprocessableEntity(err), "unexpected error: %v", err)
+		require.Equal(t, client.preOutput, out)
+	})
+
+	t.Run("messages are returned along with the post-receive error", func(t *testing.T) {
+		ctx := context.Background()
+		msg := postMsg
+		client := &recordingClient{postOutput: Output{Messages: []string{"failure message"}, Error: &msg}}
+		u := newUpdater(t, client)
+
+		_, err := u.Pre(ctx)
+		require.NoError(t, err)
+		require.NoError(t, u.UpdateRef(ctx))
+
+		out, err := u.Post(ctx)
+		require.ErrorContains(t, err, postMsg)
+		require.Equal(t, client.postOutput, out)
+	})
+
+	t.Run("output is empty if the pre-receive call fails", func(t *testing.T) {
+		callErr := errors.New("pre-receive is down")
+		client := &recordingClient{preOutput: Output{Messages: []string{"ignored"}}, preErr: callErr}
+		u := newUpdater(t, client)
+
+		out, err := u.Pre(context.Background())
+		require.ErrorIs(t, err, callErr)
+		require.Equal(t, Output{}, out)
+	})
+
+	t.Run("output is empty if the post-receive call fails", func(t *testing.T) {
+		ctx := context.Background()
+		callErr := errors.New("post-receive is down")
+		client := &recordingClient{postOutput: Output{Messages: []string{"ignored"}}, postErr: callErr}
+		u := newUpdater(t, client)
+
+		require.NoError(t, callPre(ctx, u))
+		require.NoError(t, u.UpdateRef(ctx))
+
+		out, err := u.Post(ctx)
+		require.ErrorIs(t, err, callErr)
+		require.Equal(t, Output{}, out)
+	})
+
+	t.Run("output is empty without hooks", func(t *testing.T) {
+		ctx := context.Background()
+		r := newTestRepo(t)
+
+		u, err := CreateRefUpdater(r.path)
+		require.NoError(t, err)
+		require.NoError(t, u.Init(ctx, []ReferenceUpdate{{Ref: testBranchRef, Old: sha.Nil, New: r.c1}}))
+
+		out, err := u.Pre(ctx)
+		require.NoError(t, err)
+		require.Equal(t, Output{}, out)
+
+		require.NoError(t, u.UpdateRef(ctx))
+
+		out, err = u.Post(ctx)
+		require.NoError(t, err)
+		require.Equal(t, Output{}, out)
+	})
+
+	t.Run("Do discards the messages", func(t *testing.T) {
+		r := newTestRepo(t)
+		client := &recordingClient{
+			preOutput:  Output{Messages: []string{"pre message"}},
+			postOutput: Output{Messages: []string{"post message"}},
+		}
+
+		u, err := CreateRefUpdater(r.path, WithHooks(&recordingClientFactory{client: client}, nil))
+		require.NoError(t, err)
+
+		require.NoError(t, doOne(context.Background(), u, testBranchRef, sha.Nil, r.c1))
+		require.Equal(t, map[string]string{testBranchRef: "c1"}, r.refs())
+		require.Equal(t, []string{"pre", "post"}, client.events)
+	})
+}
+
+// doAll runs the full ref update by calling all methods of RefUpdater in the correct order,
+// the same way as initializing it and passing it to sharedrepo.RefRunner does.
+// It discards the returned hook outputs.
+func doAll(ctx context.Context, u *RefUpdater, refs []ReferenceUpdate) error {
+	if err := u.Init(ctx, refs); err != nil {
+		return fmt.Errorf("init failed: %w", err)
+	}
+
+	if err := callPre(ctx, u); err != nil {
+		return fmt.Errorf("pre failed: %w", err)
+	}
+
+	if err := u.UpdateRef(ctx); err != nil {
+		return fmt.Errorf("update failed: %w", err)
+	}
+
+	if err := callPost(ctx, u); err != nil {
+		return fmt.Errorf("post failed: %w", err)
+	}
+
+	return nil
+}
+
+// doOne runs the full ref update of only one reference.
+//
+//nolint:unparam
+func doOne(ctx context.Context, u *RefUpdater, ref string, oldValue, newValue sha.SHA) error {
+	return doAll(ctx, u, []ReferenceUpdate{{Ref: ref, Old: oldValue, New: newValue}})
+}
+
+// callPre calls RefUpdater.Pre and discards the returned hook output.
+func callPre(ctx context.Context, u *RefUpdater, alternateDirs ...string) error {
+	_, err := u.Pre(ctx, alternateDirs...)
+	return err
+}
+
+// callPost calls RefUpdater.Post and discards the returned hook output.
+func callPost(ctx context.Context, u *RefUpdater, alternateDirs ...string) error {
+	_, err := u.Post(ctx, alternateDirs...)
+	return err
 }
 
 // recordingClient is a Client that records the hooks that have been called and the data they were called with.

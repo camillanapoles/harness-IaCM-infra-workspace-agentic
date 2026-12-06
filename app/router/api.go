@@ -84,6 +84,7 @@ import (
 	"github.com/harness/gitness/app/services/usage"
 	"github.com/harness/gitness/audit"
 	"github.com/harness/gitness/git"
+	"github.com/harness/gitness/tracing"
 	"github.com/harness/gitness/types"
 	"github.com/harness/gitness/types/enum"
 
@@ -137,6 +138,9 @@ func NewAPIHandler(
 	r := chi.NewRouter()
 
 	// Apply common api middleware.
+	if tracing.Enabled(config.Tracing.Exporter) && config.Tracing.HTTPGRPCEnabled {
+		r.Use(tracing.HTTPRoute())
+	}
 	r.Use(nocache.NoCache)
 	r.Use(middleware.Recoverer)
 
@@ -504,6 +508,10 @@ func setupRepos(r chi.Router,
 			r.Post("/squash", handlerrepo.HandleSquash(repoCtrl))
 			r.Post("/merge-commit", handlerrepo.HandleMergeCommit(repoCtrl))
 
+			// serves committed repo content, so it is metered like /raw and /archive.
+			r.With(
+				usage.Middleware(usageSender),
+			).Get("/codeowners", handlerrepo.HandleCodeOwnersRaw(repoCtrl))
 			r.Get("/codeowners/validate", handlerrepo.HandleCodeOwnersValidate(repoCtrl))
 
 			r.With(
@@ -732,6 +740,13 @@ func SetupPullReq(r chi.Router, pullreqCtrl *pullreq.Controller) {
 				r.Route("/combined", func(r chi.Router) {
 					r.Get("/", handlerpullreq.HandleReviewerCombinedList(pullreqCtrl))
 				})
+			})
+			r.Route("/watch", func(r chi.Router) {
+				r.Put("/", handlerpullreq.HandleWatch(pullreqCtrl))
+				r.Delete("/", handlerpullreq.HandleUnwatch(pullreqCtrl))
+			})
+			r.Route("/watchers", func(r chi.Router) {
+				r.Get("/", handlerpullreq.HandleWatcherList(pullreqCtrl))
 			})
 			r.Route("/reviews", func(r chi.Router) {
 				r.Post("/", handlerpullreq.HandleReviewSubmit(pullreqCtrl))

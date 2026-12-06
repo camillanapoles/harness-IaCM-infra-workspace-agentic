@@ -282,6 +282,9 @@ type (
 		// UpdateSize updates the size of a specific repository in the database (size is in KiB).
 		UpdateSize(ctx context.Context, id int64, sizeInKiB, sizeLFSInKiB int64) error
 
+		// UpdateLastGITPush moves the last git push time forward. A missing repo is ignored.
+		UpdateLastGITPush(ctx context.Context, repoID int64, pushedAt int64) error
+
 		// GetSize returns the repo size.
 		GetSize(ctx context.Context, id int64) (int64, error)
 
@@ -357,6 +360,14 @@ type (
 			ctx context.Context,
 			repoID int64,
 		) ([]*types.RepoLangStat, error)
+
+		// ListByRepoIDs returns the languages of several repositories at once,
+		// keyed by repo id. Each repo's languages are ordered by size (largest
+		// first). Repos without languages are absent from the map.
+		ListByRepoIDs(
+			ctx context.Context,
+			repoIDs []int64,
+		) (map[int64][]*types.RepoLangStat, error)
 	}
 
 	LinkedRepoStore interface {
@@ -634,6 +645,13 @@ type (
 		// Update updates the pull request reviewer.
 		Update(ctx context.Context, v *types.PullReqReviewer) error
 
+		// ResetDecision sets an approval or a plain review back to pending and clears the
+		// reviewed SHA and the latest review reference. It's a single conditional update:
+		// the returned bool is true only if this call changed the row, and false if the
+		// reviewer is missing, already pending, or has requested changes: a change request
+		// is never reset. Review history is left untouched.
+		ResetDecision(ctx context.Context, prID, principalID int64) (bool, error)
+
 		// Delete the Pull request reviewer
 		Delete(ctx context.Context, prID, principalID int64) error
 
@@ -641,6 +659,23 @@ type (
 		List(ctx context.Context, prID int64) ([]*types.PullReqReviewer, error)
 
 		// Count returns the total number of pull request reviewers for the pull request.
+		Count(ctx context.Context, prID int64) (int64, error)
+	}
+
+	PullReqWatcherStore interface {
+		// Create adds the principal to the watchers of the pull request. It's a no-op if already watching.
+		Create(ctx context.Context, prID, principalID int64) error
+
+		// Delete removes the principal from the watchers of the pull request. It's a no-op if not watching.
+		Delete(ctx context.Context, prID, principalID int64) error
+
+		// Exists returns true if the principal is watching the pull request.
+		Exists(ctx context.Context, prID, principalID int64) (bool, error)
+
+		// List returns the watchers of the pull request.
+		List(ctx context.Context, prID int64) ([]*types.PullReqWatcher, error)
+
+		// Count returns the number of watchers of the pull request.
 		Count(ctx context.Context, prID int64) (int64, error)
 	}
 
@@ -657,8 +692,33 @@ type (
 		// CreateMany inserts reviewer suggestions in batch and ignores conflicts.
 		CreateMany(ctx context.Context, suggestions []*types.PullReqReviewerSuggestion) error
 
-		// Delete removes reviewer suggestion by pull request id and principal id.
+		// UpsertMany inserts reviewer suggestions in batch and updates reason, kind, rank, user group
+		// and commit sha of the existing ones.
+		UpsertMany(ctx context.Context, suggestions []*types.PullReqReviewerSuggestion) error
+
+		// Delete removes the reviewer suggestion by pull request id and principal id. Dismissed suggestions
+		// are kept and not found.
 		Delete(ctx context.Context, prID, principalID int64) error
+
+		// Dismiss removes a manual reviewer suggestion by pull request id and principal id. A suggestion
+		// maintained by a source is only hidden, so that it isn't suggested again. Dismissed suggestions are
+		// not found.
+		Dismiss(ctx context.Context, prID, principalID int64) error
+
+		// ListAll returns every reviewer suggestion of a pull request, including the dismissed ones.
+		ListAll(ctx context.Context, prID int64) ([]*types.PullReqReviewerSuggestion, error)
+
+		// ListBySource returns all reviewer suggestions of a pull request maintained by the given source.
+		ListBySource(
+			ctx context.Context, prID int64, source enum.ReviewerSuggestionSource,
+		) ([]*types.PullReqReviewerSuggestion, error)
+
+		// MarkStaleBySource flags all reviewer suggestions of the given source as stale.
+		MarkStaleBySource(ctx context.Context, prID int64, source enum.ReviewerSuggestionSource) error
+
+		// DeleteMany removes the reviewer suggestions of the given principals for good, dismissed ones included.
+		// Unknown principals are ignored.
+		DeleteMany(ctx context.Context, prID int64, principalIDs []int64) error
 	}
 
 	// UserGroupReviewerStore defines the pull request usergroup reviewer storage.
